@@ -20,9 +20,17 @@ type StartupListener struct {
 	mu             sync.Mutex
 	ready          chan struct{}
 	handler        http.Handler
+	tlsEnabled     bool
 }
 
-func ListenDuringStartup(host string, port int, listen func(string, string) (net.Listener, error)) (*StartupListener, error) {
+// ListenDuringStartupTLS binds the listener before initialization completes.
+// TLS is enabled only when both certFile and keyFile are non-empty after
+// trimming; a half-configured pair keeps serving plain HTTP.
+func ListenDuringStartupTLS(host string, port int, certFile, keyFile string, listen func(string, string) (net.Listener, error)) (*StartupListener, error) {
+	certFile = strings.TrimSpace(certFile)
+	keyFile = strings.TrimSpace(keyFile)
+	tlsEnabled := certFile != "" && keyFile != ""
+
 	addr := cloudListenAddress(host, port)
 	listener, err := listen("tcp", addr)
 	if err != nil {
@@ -30,13 +38,18 @@ func ListenDuringStartup(host string, port int, listen func(string, string) (net
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	startup := &StartupListener{
-		addr: addr, listener: listener, initialization: ctx, ready: make(chan struct{}),
+		addr: addr, listener: listener, initialization: ctx, ready: make(chan struct{}), tlsEnabled: tlsEnabled,
 	}
 	startup.server = http.Server{Handler: http.HandlerFunc(startup.serveHTTP), DisableGeneralOptionsHandler: true}
 	go func() {
-		err := startup.server.Serve(listener)
+		var serveErr error
+		if tlsEnabled {
+			serveErr = startup.server.ServeTLS(listener, certFile, keyFile)
+		} else {
+			serveErr = startup.server.Serve(listener)
+		}
 		startup.mu.Lock()
-		cancel(err)
+		cancel(serveErr)
 		startup.mu.Unlock()
 	}()
 	return startup, nil

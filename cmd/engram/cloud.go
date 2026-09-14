@@ -129,6 +129,8 @@ func cloudRuntimeServerOptions(cfg cloud.Config, cs *cloudstore.CloudStore, allo
 		cloudserver.WithMaxPushBodyBytes(cfg.MaxPushBodyBytes),
 		cloudserver.WithSyncStatusProvider(cloudDashboardStatusProvider{store: cs, projects: allowedProjects}),
 		cloudserver.WithVersion(version),
+		cloudserver.WithTLS(os.Getenv("ENGRAM_CLOUD_TLS_CERT"), os.Getenv("ENGRAM_CLOUD_TLS_KEY")),
+		cloudserver.WithDashboardFromEnv(),
 	}
 	if authenticator != nil {
 		options = append(options, cloudserver.WithPrincipalProjectAuthorizer(cloudPrincipalProjectAuthorizer{store: grantStore}))
@@ -1074,7 +1076,13 @@ func cmdCloudServe() {
 var listenCloudDuringStartup = net.Listen
 
 func runCloudServe(cfg cloud.Config) error {
-	startup, err := cloudserver.ListenDuringStartup(cfg.BindHost, cfg.Port, listenCloudDuringStartup)
+	startup, err := cloudserver.ListenDuringStartupTLS(
+		cfg.BindHost,
+		cfg.Port,
+		os.Getenv("ENGRAM_CLOUD_TLS_CERT"),
+		os.Getenv("ENGRAM_CLOUD_TLS_KEY"),
+		listenCloudDuringStartup,
+	)
 	if err != nil {
 		return err
 	}
