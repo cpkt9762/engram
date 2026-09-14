@@ -651,13 +651,14 @@ func (s *Store) JudgeRelation(p JudgeRelationParams) (*Relation, error) {
 		return nil, fmt.Errorf("JudgeRelation: check existence: %w", err)
 	}
 
-	// Redact explanations before persistence; responses and sync read this row.
+	// Redact private blocks and credential-shaped text before persistence;
+	// responses and sync read this row.
 	if p.Reason != nil {
-		reason := stripPrivateTags(*p.Reason)
+		reason := sanitizeForStorage(*p.Reason)
 		p.Reason = &reason
 	}
 	if p.Evidence != nil {
-		evidence := stripPrivateTags(*p.Evidence)
+		evidence := sanitizeForStorage(*p.Evidence)
 		p.Evidence = &evidence
 	}
 

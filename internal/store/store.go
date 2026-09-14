@@ -4228,6 +4228,8 @@ func (s *Store) EndSession(id string, summary string) error {
 }
 
 func (s *Store) endSessionOperation(id, summary string) func(*sql.Tx) error {
+	// Sanitize new summaries without rewriting persisted values during finalization.
+	summary = sanitizeForStorage(summary)
 	return s.endSessionSummaryOperation(id, nullableString(summary))
 }
 
@@ -4651,8 +4653,9 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 }
 
 func (s *Store) prepareObservationBody(p AddObservationParams) (string, string, error) {
-	// Strip <private>...</private> tags before persisting ANYTHING.
-	title := stripPrivateTags(p.Title)
+	// Strip <private>...</private> tags and redact credential-shaped text
+	// before persisting ANYTHING.
+	title := sanitizeForStorage(p.Title)
 	content, _ := s.prepareStoredContent(p.Content)
 
 	// The title guard runs on the post-strip title so redaction cannot turn a
@@ -5408,7 +5411,7 @@ func (s *Store) ContentTruncation(content string) TruncationMetadata {
 }
 
 func (s *Store) prepareStoredContent(content string) (string, TruncationMetadata) {
-	content = stripPrivateTags(content)
+	content = sanitizeForStorage(content)
 	metadata := TruncationMetadata{
 		OriginalBytes: len(content),
 		LimitBytes:    s.cfg.MaxObservationLength,
@@ -5813,11 +5816,11 @@ func (s *Store) validateObservationUpdate(p UpdateObservationParams) error {
 		return ErrObservationFindReplaceInputTooLarge
 	}
 	if p.Title != nil {
-		if err := ValidateObservationTitle(stripPrivateTags(*p.Title)); err != nil {
+		if err := ValidateObservationTitle(sanitizeForStorage(*p.Title)); err != nil {
 			return err
 		}
 	}
-	if p.Content != nil && stripPrivateTags(*p.Content) == "" {
+	if p.Content != nil && sanitizeForStorage(*p.Content) == "" {
 		return ErrObservationContentRequired
 	}
 
@@ -5852,7 +5855,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		typ = *p.Type
 	}
 	if p.Title != nil {
-		title = stripPrivateTags(*p.Title)
+		title = sanitizeForStorage(*p.Title)
 	}
 	if p.Content != nil {
 		content, _ = s.prepareStoredContent(*p.Content)
@@ -14371,11 +14374,15 @@ func NormalizeProject(project string) (normalized string, warning string) {
 // a normalized segment from title/content for stable cross-session keys.
 func SuggestTopicKey(typ, title, content string) string {
 	family := inferTopicFamily(typ, title, content)
-	segmentSource := stripPrivateTags(title)
+	// Topic keys are derived from the same text and get persisted alongside
+	// the observation, so a credential in the title must not survive into one.
+	// sanitizeForStorage is redactSecrets(stripPrivateTags(s)), so it already
+	// covers the private-tag stripping this used to do on its own.
+	segmentSource := sanitizeForStorage(title)
 	segment := normalizeTopicSegment(segmentSource)
 
 	if segment == "" {
-		words := strings.Fields(stripPrivateTags(content))
+		words := strings.Fields(sanitizeForStorage(content))
 		if len(words) > 8 {
 			words = words[:8]
 		}
@@ -14591,6 +14598,45 @@ func validateShortTermFTSQuery(query string) error {
 		return fmt.Errorf("%w: got %d terms; maximum is %d terms for short-term search; shorten the query and retry", ErrFTSQueryTooLarge, terms, maxFTSShortTermQueryTerms)
 	}
 	return nil
+}
+
+// secretPatterns matches credential shapes that must never reach the database.
+//
+// stripPrivateTags only helps when the agent remembered to wrap the secret in
+// <private> tags, which in practice it does not: a real corpus migrated into
+// this store carried 11 live credentials across 40 rows, several of them in
+// observations whose whole subject was "this credential is exposed". The
+// filter has to be unconditional, not opt-in.
+//
+// Each pattern anchors on a vendor prefix and a minimum length so ordinary
+// prose cannot trip it. The label is kept in the replacement so the
+// surrounding narrative still reads.
+var secretPatterns = []struct {
+	label string
+	re    *regexp.Regexp
+}{
+	{"github-pat", regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)},
+	{"github-token", regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}`)},
+	{"sk-key", regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{20,}`)},
+	{"ctx7-key", regexp.MustCompile(`\bctx7sk-[A-Za-z0-9\-]{20,}`)},
+	{"aws-akid", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"slack-token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{10,}`)},
+	{"private-key", regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)},
+}
+
+// redactSecrets replaces credential-shaped substrings with a labelled marker.
+func redactSecrets(s string) string {
+	for _, p := range secretPatterns {
+		s = p.re.ReplaceAllString(s, "[REDACTED:"+p.label+"]")
+	}
+	return s
+}
+
+// sanitizeForStorage is the single gate every persisted piece of user-authored
+// text passes through. The two filters are independent -- a <private> block is
+// removed whole either way -- so the order is not load-bearing.
+func sanitizeForStorage(s string) string {
+	return redactSecrets(stripPrivateTags(s))
 }
 
 // sanitizeFTS wraps each word in quotes so FTS5 doesn't choke on special chars.
