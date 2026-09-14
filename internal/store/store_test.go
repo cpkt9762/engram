@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -21413,5 +21414,50 @@ func TestSuggestTopicKeyDoesNotLeakCredentials(t *testing.T) {
 	key := SuggestTopicKey("discovery", "rotate "+secret+" now", "body")
 	if strings.Contains(key, "sk-proj") {
 		t.Fatalf("topic key leaked a credential: %q", key)
+	}
+}
+
+func TestStoreTightensDataDirAndDatabasePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not represented by os.Stat on Windows")
+	}
+	dir := t.TempDir()
+	// Start from the modes engram used to leave behind, so this also covers
+	// upgrading an existing install rather than only a fresh one.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("chmod dir: %v", err)
+	}
+
+	s, err := New(FallbackConfig(dir))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Force a write so the WAL sidecars exist.
+	if err := s.CreateSession("perm-session", "engram", dir); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	di, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if got := di.Mode().Perm(); got != 0o700 {
+		t.Fatalf("data dir mode = %04o, want 0700", got)
+	}
+
+	// Upstream already gets all three to 0600 on a fresh install; these
+	// assertions pin that rather than claim credit for it. The directory
+	// assertion above is the one that fails without secureDataDir.
+	dbPath := filepath.Join(dir, "engram.db")
+	for _, name := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, err := os.Stat(name)
+		if err != nil {
+			t.Fatalf("stat %s: %v", filepath.Base(name), err)
+		}
+		if got := fi.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", filepath.Base(name), got)
+		}
 	}
 }
