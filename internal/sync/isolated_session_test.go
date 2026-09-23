@@ -69,12 +69,17 @@ func TestCloudExportImportIsolatedSessionWithObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport := newFakeCloudTransport()
-	result, err := NewCloudWithTransport(src, transport, "target").Export("alice", "target")
+	exporter := NewCloudWithTransport(src, transport, "target")
+	result, err := exporter.Export("alice", "target")
 	if err != nil || result.IsEmpty {
 		t.Fatalf("export = %+v, %v", result, err)
 	}
+	raw, err := exporter.openChunkFromCloud(transport.chunks[result.ChunkID])
+	if err != nil {
+		t.Fatalf("open sealed chunk: %v", err)
+	}
 	var chunk ChunkData
-	if err := json.Unmarshal(transport.chunks[result.ChunkID], &chunk); err != nil {
+	if err := json.Unmarshal(raw, &chunk); err != nil {
 		t.Fatal(err)
 	}
 	parentIncluded := false
@@ -86,6 +91,7 @@ func TestCloudExportImportIsolatedSessionWithObservation(t *testing.T) {
 	if !parentIncluded {
 		t.Fatal("exported observation without its isolated parent session mutation")
 	}
+	shareCloudKey(t, src, dst)
 	importer := NewCloudWithTransport(dst, transport, "target")
 	for i := 0; i < 2; i++ {
 		if _, err := importer.Import(); err != nil {

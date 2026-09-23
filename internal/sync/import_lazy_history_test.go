@@ -177,7 +177,7 @@ func TestCloudImportRelationFreeKeepsIncrementalValidation(t *testing.T) {
 	s, sy, tr, _ := lazyHistoryFixture(t, 4, "no-relation")
 	tr.manifest.Chunks = append(tr.manifest.Chunks, ChunkEntry{ID: "later-invalid"})
 	tr.chunks["later-invalid"] = []byte("not-json")
-	if _, err := sy.Import(); err == nil || !strings.Contains(err.Error(), "parse chunk later-invalid") {
+	if _, err := sy.Import(); err == nil || (!strings.Contains(err.Error(), "parse chunk later-invalid") && !strings.Contains(err.Error(), "open chunk later-invalid: cloudcrypto: parse chunk")) {
 		t.Fatalf("import error=%v", err)
 	}
 	if _, err := s.GetObservationBySyncID("control-observation"); err != nil {
