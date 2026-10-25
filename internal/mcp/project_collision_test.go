@@ -113,9 +113,6 @@ func TestMCPImplicitGitProjectCollisionAdvisory(t *testing.T) {
 			call(handleSave(db, MCPConfig{}, activity), configured, args("configured name"), false)
 
 			collisionDirectory := second
-			if tc.name == "mem_save" {
-				collisionDirectory = filepath.Dir(second)
-			}
 			if tc.name == "mem_capture_passive" {
 				empty := args("nothing extracted")
 				empty["content"] = "There is no learning section in this input."
@@ -148,10 +145,7 @@ func TestMCPImplicitGitProjectCollisionAdvisory(t *testing.T) {
 					t.Fatalf("expected the fixture failure without an advisory, got %q", message)
 				}
 			}
-			warning := call(tool, collisionDirectory, args("collision"), true)
-			if tc.name == "mem_save" && !strings.Contains(warning, "auto-promoted child repository:") {
-				t.Fatalf("collision advisory replaced the project discovery warning: %q", warning)
-			}
+			call(tool, collisionDirectory, args("collision"), true)
 			call(tool, second, args("repeat"), false)
 		})
 	}

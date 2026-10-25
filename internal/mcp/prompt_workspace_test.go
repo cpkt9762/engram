@@ -78,54 +78,34 @@ func TestSavePromptUsesPerCallWorkspaceAndRuntimeSession(t *testing.T) {
 	}
 }
 
-func TestPromptWorkspacePreservesAmbiguityRecoveryPath(t *testing.T) {
+func TestPromptWorkspaceUsesParentFolderOutsideGit(t *testing.T) {
 	s := newMCPTestStore(t)
 	t.Chdir(t.TempDir())
 	t.Setenv("ENGRAM_PROJECT", "")
-	parents := []string{t.TempDir(), t.TempDir()}
-	for _, parent := range parents {
-		for _, name := range []string{"repo-a", "repo-b"} {
-			dir := filepath.Join(parent, name)
-			if err := os.Mkdir(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			initTestGitRepo(t, dir)
-		}
-	}
-	h := handleSavePrompt(s, MCPConfig{}, NewSessionActivity(0))
-	args := map[string]any{"directory": parents[0], "content": "chosen workspace prompt"}
-	call := func() *mcppkg.CallToolResult {
-		t.Helper()
-		res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
-		if err != nil {
+	parent := t.TempDir()
+	for _, name := range []string{"repo-a", "repo-b"} {
+		dir := filepath.Join(parent, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		return res
+		initTestGitRepo(t, dir)
 	}
-	first := call()
-	if !first.IsError {
-		t.Fatal("expected directory ambiguity")
+	h := handleSavePrompt(s, MCPConfig{}, NewSessionActivity(0))
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"directory": parent, "content": "chosen workspace prompt"}}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	token, ok := callResultJSON(t, first)["recovery_token"].(string)
-	if !ok || token == "" {
-		t.Fatal("missing recovery token")
-	}
-	args["project"], args["project_choice_reason"] = "repo-a", "user_selected_after_ambiguous_project"
-	if res := call(); !res.IsError {
-		t.Fatal("recovery admitted without token")
-	}
-	args["recovery_token"], args["directory"] = token, parents[1]
-	if res := call(); !res.IsError {
-		t.Fatal("token from another workspace was admitted")
-	}
-	args["directory"] = parents[0]
-	res := call()
 	if res.IsError {
-		t.Fatal(callResultText(t, res))
+		t.Fatalf("expected parent folder save to succeed, got: %s", callResultText(t, res))
 	}
-	prompts, err := s.RecentPrompts("repo-a", 10)
+	wantProject := project.CanonicalizeProjectName(filepath.Base(parent))
+	prompts, err := s.RecentPrompts(wantProject, 10)
 	if err != nil || len(prompts) != 1 {
-		t.Fatalf("recovery prompts=%+v error=%v", prompts, err)
+		t.Fatalf("parent folder prompts for %q=%+v error=%v", wantProject, prompts, err)
+	}
+	childPrompts, err := s.RecentPrompts("repo-a", 10)
+	if err != nil || len(childPrompts) != 0 {
+		t.Fatalf("unexpected prompt under child repo-a: %+v error=%v", childPrompts, err)
 	}
 }
 
