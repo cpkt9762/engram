@@ -479,6 +479,8 @@ search tools (which return a tool error). Relation-candidate queries and batched
 conflict-scan source titles share the byte bound; their FTS-only path does not
 use the LIKE term cap. Valid inputs are not silently truncated by this policy.
 
+With `match_mode=any`, queries containing a term shorter than three Unicode characters use the LIKE scan and sort by distinct query terms matched in title/content/topic_key, then distinct terms matched in title, then updated time and ID (all descending). Matches only in type/tool_name/project remain eligible with zero relevance; `all` mode and long-term-only FTS ranking are unchanged.
+
 - `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&org=ORG&limit=N&match_mode=all&response_format=compact`
   - `org` is trimmed; a nonblank value returns only observations with that org, and an omitted or blank value applies no org filter.
   - With `response_format` omitted or empty: `200` with the existing JSON array of full search results.
