@@ -241,7 +241,7 @@ function verification(text) {
   assert.match(job(text, 'e2e-tests'), /name: E2E Tests\n/);
   assert.match(job(text, 'e2e-tests'), /run: go test -tags e2e \.\/internal\/server\/\.\.\.\n/);
   assert.match(job(text, 'plugin-tests'), /name: Plugin Tests\n/);
-  assert.match(job(text, 'plugin-tests'), /run: npm test\n/);
+  assert.match(job(text, 'plugin-tests'), /working-directory: plugin\/pi\n        run: npm test\n/);
 }
 
 // Only evaluate the existing fixed Actions expression subset with no proof selection.
