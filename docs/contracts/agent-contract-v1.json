@@ -1,6 +1,6 @@
 {
   "contract_id": "engram.agent-contract/v1",
-  "digest": "96341a7066409d29857b2c65a459cd54fe625f93e2619bb07200a4d0e3fa0d15",
+  "digest": "2db315bf2a704f3c69ed0f0cb9bec3f80d720d068f00a167011bdda842345911",
   "operations": {
     "mem_capture_passive": {
       "annotations": {
@@ -778,7 +778,7 @@
             "type": "number"
           },
           "match_mode": {
-            "description": "Token matching: \"all\" (default — every token must match, FTS5 AND) or \"any\" (any token matches — broader recall for multi-token queries). Any other value returns an error.",
+            "description": "Token matching: all is the default (every term must match). If an omitted or blank match_mode finds no memory containing all searchable terms, multi-term searches return explicitly marked any-term matches ranked by matched term count. Explicit all never falls back. Explicit any matches any term. Other values return an error.",
             "type": "string"
           },
           "org": {
@@ -817,6 +817,7 @@
         "guarantees": [
           "all_projects=true ignores project selection",
           "match_mode is all by default or any; other values are rejected",
+          "omitted or blank match_mode with zero all-term matches falls back for multiple distinct searchable terms to marked any-term matches ranked by matched term count; explicit modes never fall back",
           "personal scope without explicit project searches across projects",
           "default limit is 10"
         ],

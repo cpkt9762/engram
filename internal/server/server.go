@@ -951,8 +951,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Limit:     queryInt(r, "limit", 10),
 		MatchMode: matchMode,
 	}
+	// A blank match_mode is the default, so only a named mode disables the fallback.
+	matchModeProvided := strings.TrimSpace(params.Get("match_mode")) != ""
 	if responseFormat == "compact" {
-		previews, relations, searchErr := agentops.SearchPreviews(r.Context(), s.store, query, opts)
+		previews, relations, fallback, searchErr := agentops.SearchPreviewsWithFallback(r.Context(), s.store, query, opts, matchModeProvided)
 		if searchErr != nil {
 			if errors.Is(searchErr, store.ErrFTSQueryTooLarge) {
 				jsonError(w, http.StatusBadRequest, searchErr.Error())
@@ -965,10 +967,15 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if len(previews) == 0 {
 			summary = fmt.Sprintf("No memories found for: %q", query)
 		}
-		jsonResponse(w, http.StatusOK, map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)})
+		body := map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)}
+		if fallback != nil {
+			w.Header().Set("X-Engram-Search-Fallback", "any")
+			body["match_fallback"] = fallback
+		}
+		jsonResponse(w, http.StatusOK, body)
 		return
 	}
-	results, err := s.store.SearchContext(r.Context(), query, opts)
+	results, fallback, err := s.store.SearchWithFallbackContext(r.Context(), query, opts, matchModeProvided)
 	if err != nil {
 		if errors.Is(err, store.ErrFTSQueryTooLarge) {
 			jsonError(w, http.StatusBadRequest, err.Error())
@@ -981,6 +988,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		results = []store.SearchResult{}
 	}
 
+	if fallback != nil {
+		w.Header().Set("X-Engram-Search-Fallback", "any")
+	}
 	jsonResponse(w, http.StatusOK, results)
 }
 

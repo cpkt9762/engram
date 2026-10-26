@@ -8,14 +8,15 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
 
-// SearchPreviews loads bounded hits and their annotations under one request context.
-func SearchPreviews(ctx context.Context, s *store.Store, query string, opts store.SearchOptions) ([]store.SearchPreviewResult, map[string]store.ObservationRelations, error) {
-	hits, err := s.SearchPreviewsContext(ctx, query, opts)
+// SearchPreviewsWithFallback loads bounded hits (falling back to ranked any-term
+// LIKE matches on an implicit empty all-term search) and their annotations.
+func SearchPreviewsWithFallback(ctx context.Context, s *store.Store, query string, opts store.SearchOptions, matchModeProvided bool) ([]store.SearchPreviewResult, map[string]store.ObservationRelations, *store.SearchFallback, error) {
+	hits, fallback, err := s.SearchPreviewsWithFallbackContext(ctx, query, opts, matchModeProvided)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	relations, err := s.SearchPreviewRelationsContext(ctx, hits)
-	return hits, relations, err
+	return hits, relations, fallback, err
 }
 
 // HistoryCursor validates a supplied JSON number before conversion to int64.

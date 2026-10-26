@@ -20,7 +20,7 @@ func TestReadInputs(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := SearchPreviews(ctx, &store.Store{}, "query", store.SearchOptions{}); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := SearchPreviewsWithFallback(ctx, &store.Store{}, "query", store.SearchOptions{}, false); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
