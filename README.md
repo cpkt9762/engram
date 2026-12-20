@@ -1,6 +1,29 @@
 <!-- markdownlint-disable-next-line MD041 -->
 <a id="top"></a>
 
+> [!NOTE]
+> **这是 `cpkt9762/engram` 的 fork。** 改动都在 [`fork-rebuild`](https://github.com/cpkt9762/engram/tree/fork-rebuild) 分支，
+> 基于上游 `Gentleman-Programming/engram` 的 `f575a0bb`（v3.8.0），以补丁序列维护，每次跟进上游时整体重放。
+>
+> 相对上游的改动：
+>
+> - **云同步安全**：同步内容字段级加密（两条同步通道都封装）、云服务支持 TLS（适配 `StartupListener`）且可关闭 dashboard、写入前脱敏凭据（含 `JudgeRelation`）、
+>   数据目录仅属主可读；加密 key 的 macOS 钥匙串备份不覆盖已有条目，也不会阻塞启动；支持默认关闭的 managed 身份自动授权开关。
+> - **同步与检索修复**：push 失败不再阻断 pull；项目改名后，已同步的记录会按当前内容重新推送；CJK 检索按词分流（无检索词时回到上游 FTS 路径）；检索结果上限提高到 100；
+>   any 模式的短词检索按命中的词数排序；默认搜索无全词命中时回退任一词并显式标注。
+> - **项目命名**：在 git 仓库里以 git 项目名为准（`.engram/config.json` 仍优先，remote 改名不改项目名），不在 git 里就用文件夹自己的名字；
+>   agent 显式传入当前目录的别名（目录名、worktree 名、origin 名及大小写、分隔符变体）时，存到同一个项目下。
+>   `engram projects rename` 把一个项目整体并入另一个，执行前备份并预检，autosync 有在途推送时拒绝执行。
+> - **DeepSeek Harness（DSH）与 Paseo 适配器**：[`plugin/dsh`](plugin/dsh/README.md) 通过 `engram serve` 的 HTTP 接口读写同一个记忆库，
+>   提供全部 23 个记忆工具、prompt 与工具结果捕获、压缩归档和跨项目写入，用 `engram setup dsh` 装进 DSH profile（默认 `acp`，
+>   可用 `ENGRAM_DSH_PROFILE` 指定）；`plugin/paseo` 提供 Paseo 工作区同步按钮、状态页与记忆面板。
+>
+> 每个补丁的说明、冲突解法和验证方法见 [`docs/fork-patches/README.md`](docs/fork-patches/README.md)；
+> 改动之前的版本保存在 `fork-rebuild-backup-*` 分支。
+>
+> 每次推送 `fork-rebuild` 且 CI 全部通过后，会自动发布到 [Releases](https://github.com/cpkt9762/engram/releases)（tag 为 `fork-年.月.日.序号`）：
+> 说明里列出相对上一版的改动和完整补丁序列，并附各平台的二进制与 Pi 插件包。
+
 <div align="center">
 
 <img width="100%" alt="Engram neon elephant banner: the elephant exhales a memory stream (remember, sync, recall), the ENGRAM wordmark is written on, and the tagline One Brain. Local or Cloud. appears" src="assets/branding/engram-banner.gif" />
