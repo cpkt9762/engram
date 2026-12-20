@@ -1,0 +1,63 @@
+From fd7d1a4ae7bc67f47e42d933320933b45831e74d Mon Sep 17 00:00:00 2001
+From: cpkt9762 <cpkt9762@163.com>
+Date: Sun, 1 Nov 2026 03:50:31 +0800
+Subject: [PATCH] test(ci): run the Paseo adapter checks in Plugin Tests
+
+Install the plugin's locked dependencies, typecheck it and run its tests in
+the Plugin Tests job, next to the DSH adapter steps. The job already sets
+up Node and Go, and the plugin's real-server test builds engram itself.
+
+ci.yml changes, so the pinned baseline hash in
+issue-refresh-router-workflow.test.mjs is refreshed and its comment now
+lists patch 0033.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../scripts/issue-refresh-router-workflow.test.mjs   |  5 ++++-
+ .github/workflows/ci.yml                             | 12 ++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/.github/scripts/issue-refresh-router-workflow.test.mjs b/.github/scripts/issue-refresh-router-workflow.test.mjs
+index 38fdc099..7d294f67 100644
+--- a/.github/scripts/issue-refresh-router-workflow.test.mjs
++++ b/.github/scripts/issue-refresh-router-workflow.test.mjs
+@@ -84,12 +84,15 @@ test('workflow baselines retain readiness guards and pin original-event identity
+   // #2517 adds native server E2E checks alongside the unchanged Linux gate.
+   // #2517 adds native PostgreSQL jobs and tests the fixture helper in policy CI.
+   // #2192 isolates only the observational Windows suite Go cache.
++  // fork: ci.yml carries the fork's DSH and Paseo adapter checks in Plugin Tests,
++  // fork-rebuild and fork-rebuild-* push triggers, and the fork-release job;
++  // other workflows stay upstream's.
+   // Normalize to LF for Windows and archives; retain strict full-file hash comparisons.
+   const baseline = {
+     '.github/workflows/pr-check.yml': '57fecdfa8eda8c3495c68068f8358da8bf74fe362ef569b50517e2a4dab9cd58',
+     '.github/workflows/issue-validation.yml': 'd996ffae8e1341390b818e294a1a34a70f1b06f5eabda03cb96c0f065f7115b8',
+     '.github/workflows/issue-policy.yml': '5f8bfbd9ab354f6b60d3ef35d30d5f4ee43a97eb83f61d8e0a955da37947adfd',
+-    '.github/workflows/ci.yml': '68c099d8bca8db56f75b599134f6aaf5b2393f567cbc3b500f0705b5c52466e3',
++    '.github/workflows/ci.yml': '80587b5c710de310717ad63ae9f19914317003b074e16320db8dee672108cf94',
+   };
+   for (const [path, expected] of Object.entries(baseline)) {
+     const source = path.endsWith('/pr-check.yml') ? read(path).replace(/^                  if \(!Array\.isArray\(issue\.labels\).+\n                    throw new Error\('issue labels are malformed'\);\n                  }\n/m, '').replace(/^                  if \(!Array\.isArray\(issue\.assignees\).+\n                    throw new Error\('issue assignees are malformed'\);\n                  }\n                  if \(issue\.assignees\.length === 0\) \{\n                    errors\.push\(.+\);\n                  }\n/m, '') : read(path);
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 0bd75816..2a30babb 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -1318,6 +1318,18 @@ jobs:
+         working-directory: plugin/dsh
+         run: npm test
+ 
++      - name: Install Paseo adapter dependencies
++        working-directory: plugin/paseo
++        run: npm ci --ignore-scripts
++
++      - name: Check Paseo adapter types
++        working-directory: plugin/paseo
++        run: npm run typecheck
++
++      - name: Run Paseo adapter tests
++        working-directory: plugin/paseo
++        run: npm test
++
+       # Covers the dual-major (1.x server / 2.x setup) OpenCode adapter.
+       - name: Run OpenCode plugin tests
+         run: node --test plugin/opencode/engram.test.mjs plugin/opencode/engram.v2.test.mjs plugin/opencode/engram.v2.real-server.test.mjs

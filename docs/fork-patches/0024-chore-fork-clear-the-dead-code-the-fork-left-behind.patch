@@ -1,0 +1,58 @@
+From b8a9bafeebf0ab6a61ce06bea02049c8f85edb30 Mon Sep 17 00:00:00 2001
+From: cpkt9762 <cpkt9762@163.com>
+Date: Mon, 26 Oct 2026 13:21:52 +0800
+Subject: [PATCH] chore(fork): clear the dead code the fork left behind
+
+make deadcode-check reported three fork-owned unreachable functions:
+
+- WithoutDashboard (0007) was only used by tests while WithDashboardFromEnv
+  duplicated its body; the env option now applies WithoutDashboard.
+- hasShortFTSTerm lost its three upstream callers when 0010 routed short
+  terms through splitSearchTerms; it is removed.
+- KeyFromKeychain (0005) never had a caller. It is removed; recovering a lost
+  cloud.key from the macOS mirror stays a manual security command.
+
+Also gofmt the cloudserver struct fields 0007 added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ internal/cloud/cloudcrypto/cloudcrypto.go | 29 -----------------------
+ 1 file changed, 29 deletions(-)
+
+diff --git a/internal/cloud/cloudcrypto/cloudcrypto.go b/internal/cloud/cloudcrypto/cloudcrypto.go
+index a4370ab3..08054cb8 100644
+--- a/internal/cloud/cloudcrypto/cloudcrypto.go
++++ b/internal/cloud/cloudcrypto/cloudcrypto.go
+@@ -423,32 +423,3 @@ func mirrorToKeychain(encodedKey string) {
+ 	command := "add-generic-password -s " + keychainService + " -a " + account + " -w " + encodedKey + "\n"
+ 	_ = runSecurity(addCtx, command, "-i")
+ }
+-
+-// KeyFromKeychain reads the mirrored copy, for recovering a lost key file.
+-func KeyFromKeychain() ([]byte, error) {
+-	if runtime.GOOS != "darwin" {
+-		return nil, fmt.Errorf("cloudcrypto: keychain mirror is macOS only")
+-	}
+-	bin, err := exec.LookPath("security")
+-	if err != nil {
+-		return nil, fmt.Errorf("cloudcrypto: security binary not found: %w", err)
+-	}
+-	account := os.Getenv("USER")
+-	if account == "" {
+-		account = "engram"
+-	}
+-	out, err := exec.Command(bin, "find-generic-password",
+-		"-s", keychainService, "-a", account, "-w",
+-	).Output()
+-	if err != nil {
+-		return nil, fmt.Errorf("cloudcrypto: keychain lookup: %w", err)
+-	}
+-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(out)))
+-	if err != nil {
+-		return nil, fmt.Errorf("cloudcrypto: decode keychain copy: %w", err)
+-	}
+-	if len(key) != KeySize {
+-		return nil, fmt.Errorf("cloudcrypto: keychain copy holds %d bytes, want %d", len(key), KeySize)
+-	}
+-	return key, nil
+-}

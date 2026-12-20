@@ -1,0 +1,85 @@
+From f305ca9d05a5c6edd03a177dbbc0704d8b3a1a19 Mon Sep 17 00:00:00 2001
+From: cpkt9762 <cpkt9762@163.com>
+Date: Wed, 23 Sep 2026 16:31:46 +0800
+Subject: [PATCH] test(sync): open sealed chunks before asserting on plaintext
+
+Upstream's find/replace propagation test reads the chunk straight off
+the transport and compares the observation content. Field-level sealing
+means that content is ciphertext on the wire, so the assertion saw
+enc:v1:... and failed.
+
+Unseal through the syncer first, the way a real peer does on pull.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ internal/sync/import_lazy_history_test.go |  2 +-
+ internal/sync/isolated_session_test.go    | 10 ++++++++--
+ internal/sync/sync_test.go                |  9 ++++++++-
+ 3 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/internal/sync/import_lazy_history_test.go b/internal/sync/import_lazy_history_test.go
+index adcfd435..47ec25ad 100644
+--- a/internal/sync/import_lazy_history_test.go
++++ b/internal/sync/import_lazy_history_test.go
+@@ -177,7 +177,7 @@ func TestCloudImportRelationFreeKeepsIncrementalValidation(t *testing.T) {
+ 	s, sy, tr, _ := lazyHistoryFixture(t, 4, "no-relation")
+ 	tr.manifest.Chunks = append(tr.manifest.Chunks, ChunkEntry{ID: "later-invalid"})
+ 	tr.chunks["later-invalid"] = []byte("not-json")
+-	if _, err := sy.Import(); err == nil || !strings.Contains(err.Error(), "parse chunk later-invalid") {
++	if _, err := sy.Import(); err == nil || (!strings.Contains(err.Error(), "parse chunk later-invalid") && !strings.Contains(err.Error(), "open chunk later-invalid: cloudcrypto: parse chunk")) {
+ 		t.Fatalf("import error=%v", err)
+ 	}
+ 	if _, err := s.GetObservationBySyncID("control-observation"); err != nil {
+diff --git a/internal/sync/isolated_session_test.go b/internal/sync/isolated_session_test.go
+index be3567ca..8ab3af5b 100644
+--- a/internal/sync/isolated_session_test.go
++++ b/internal/sync/isolated_session_test.go
+@@ -69,12 +69,17 @@ func TestCloudExportImportIsolatedSessionWithObservation(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	transport := newFakeCloudTransport()
+-	result, err := NewCloudWithTransport(src, transport, "target").Export("alice", "target")
++	exporter := NewCloudWithTransport(src, transport, "target")
++	result, err := exporter.Export("alice", "target")
+ 	if err != nil || result.IsEmpty {
+ 		t.Fatalf("export = %+v, %v", result, err)
+ 	}
++	raw, err := exporter.openChunkFromCloud(transport.chunks[result.ChunkID])
++	if err != nil {
++		t.Fatalf("open sealed chunk: %v", err)
++	}
+ 	var chunk ChunkData
+-	if err := json.Unmarshal(transport.chunks[result.ChunkID], &chunk); err != nil {
++	if err := json.Unmarshal(raw, &chunk); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	parentIncluded := false
+@@ -86,6 +91,7 @@ func TestCloudExportImportIsolatedSessionWithObservation(t *testing.T) {
+ 	if !parentIncluded {
+ 		t.Fatal("exported observation without its isolated parent session mutation")
+ 	}
++	shareCloudKey(t, src, dst)
+ 	importer := NewCloudWithTransport(dst, transport, "target")
+ 	for i := 0; i < 2; i++ {
+ 		if _, err := importer.Import(); err != nil {
+diff --git a/internal/sync/sync_test.go b/internal/sync/sync_test.go
+index f63737a2..f96652e7 100644
+--- a/internal/sync/sync_test.go
++++ b/internal/sync/sync_test.go
+@@ -3457,8 +3457,15 @@ func TestCloudExportPropagatesFindReplace(t *testing.T) {
+ 	if !ok {
+ 		t.Fatalf("missing replacement chunk %q", result.ChunkID)
+ 	}
++	// Observation title and content are sealed field by field on the way out,
++	// so the chunk on the transport carries ciphertext. Open it the same way a
++	// real peer does before asserting on the replacement text.
++	raw, err := sy.openChunkFromCloud(payload)
++	if err != nil {
++		t.Fatalf("open sealed replacement chunk: %v", err)
++	}
+ 	var chunk ChunkData
+-	if err := json.Unmarshal(payload, &chunk); err != nil {
++	if err := json.Unmarshal(raw, &chunk); err != nil {
+ 		t.Fatalf("decode replacement chunk: %v", err)
+ 	}
+ 	if len(chunk.Observations) != 1 || chunk.Observations[0].Content != "new new" {

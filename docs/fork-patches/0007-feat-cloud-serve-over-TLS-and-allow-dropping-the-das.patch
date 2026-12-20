@@ -1,0 +1,750 @@
+From f359390fef7211229d87f19c1c741aa5ff36a4cc Mon Sep 17 00:00:00 2001
+From: cpkt9762 <cpkt9762@163.com>
+Date: Mon, 14 Sep 2026 16:55:48 +0800
+Subject: [PATCH] feat(cloud): serve over TLS and allow dropping the dashboard
+
+Forward-port of fork patch 0009. Upstream grew a real dashboard since
+47f281c, so the server half needed restructuring rather than transplanting.
+
+Server side:
+
+- WithTLS routes Start through ListenAndServeTLS. A half-configured pair is
+  ignored rather than fatal, so setting only the cert keeps the listener on
+  plain HTTP instead of refusing to boot.
+- WithoutDashboard / WithDashboardFromEnv (ENGRAM_CLOUD_DASHBOARD=0) drop the
+  browser surface. Everything under /sync and /admin is behind withAuth, but
+  the dashboard bootstrap and login pages answer before authentication, so on
+  a published listener they are the entire pre-auth surface.
+
+The dashboard is now ~75 lines spanning dashboard.Mount plus /dashboard/
+bootstrap and eight /dashboard/admin/* routes, so it moved into its own
+mountDashboard method and the guard wraps the call. Wrapping only the
+HandleFunc calls -- the shape the original patch's smaller diff suggested --
+would have left dashboard.Mount registering /dashboard, /dashboard/login and
+the whole browser surface while the bootstrap route returned 404, which looks
+correct from the outside.
+
+TestWithoutDashboardDropsPreAuthRoutes was extended to probe the
+Mount-registered paths for exactly that reason; the original version only
+checked /dashboard/bootstrap and would have passed against the broken shape.
+Mutation-checked: neutering the guard fails the test on /dashboard. /sync/pull
+and /health are asserted to survive.
+
+Client side: upstream added newRemoteHTTPClient with a redirect guard that
+refuses to carry a bearer token to a non-HTTPS hop. Rather than replace it
+with this patch's newHTTPClient, the CA handling is merged into it, so both
+protections apply. The constructors now propagate its error, since a bad
+ENGRAM_CLOUD_CA_FILE must fail loudly instead of silently falling back to the
+system pool.
+
+ENGRAM_CLOUD_CA_FILE trusts exactly one certificate for this client. The
+usual alternative for a self-signed deployment is installing the CA as a
+system trust root, which needs sudo, applies machine-wide, and turns a leaked
+CA key into a man-in-the-middle licence for every HTTPS connection on the
+box.
+
+Full suite: the set of failing packages is byte-identical to the pristine
+upstream/main baseline (cmd/engram, internal/server, internal/setup,
+internal/version, plugin -- all pre-existing environment failures, verified
+in a clean worktree). The only difference is the added cloudcrypto package,
+which passes.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ cmd/engram/cloud.go                           |  10 +-
+ internal/cloud/cloudserver/cloudserver.go     | 106 ++++++--
+ internal/cloud/cloudserver/startup.go         |  21 +-
+ .../cloud/cloudserver/tls_dashboard_test.go   | 238 ++++++++++++++++++
+ internal/cloud/remote/tls_client_test.go      | 106 ++++++++
+ internal/cloud/remote/transport.go            |  50 +++-
+ 6 files changed, 500 insertions(+), 31 deletions(-)
+ create mode 100644 internal/cloud/cloudserver/tls_dashboard_test.go
+ create mode 100644 internal/cloud/remote/tls_client_test.go
+
+diff --git a/cmd/engram/cloud.go b/cmd/engram/cloud.go
+index e19b7a71..8f4996a3 100644
+--- a/cmd/engram/cloud.go
++++ b/cmd/engram/cloud.go
+@@ -129,6 +129,8 @@ func cloudRuntimeServerOptions(cfg cloud.Config, cs *cloudstore.CloudStore, allo
+ 		cloudserver.WithMaxPushBodyBytes(cfg.MaxPushBodyBytes),
+ 		cloudserver.WithSyncStatusProvider(cloudDashboardStatusProvider{store: cs, projects: allowedProjects}),
+ 		cloudserver.WithVersion(version),
++		cloudserver.WithTLS(os.Getenv("ENGRAM_CLOUD_TLS_CERT"), os.Getenv("ENGRAM_CLOUD_TLS_KEY")),
++		cloudserver.WithDashboardFromEnv(),
+ 	}
+ 	if authenticator != nil {
+ 		options = append(options, cloudserver.WithPrincipalProjectAuthorizer(cloudPrincipalProjectAuthorizer{store: grantStore}))
+@@ -1074,7 +1076,13 @@ func cmdCloudServe() {
+ var listenCloudDuringStartup = net.Listen
+ 
+ func runCloudServe(cfg cloud.Config) error {
+-	startup, err := cloudserver.ListenDuringStartup(cfg.BindHost, cfg.Port, listenCloudDuringStartup)
++	startup, err := cloudserver.ListenDuringStartupTLS(
++		cfg.BindHost,
++		cfg.Port,
++		os.Getenv("ENGRAM_CLOUD_TLS_CERT"),
++		os.Getenv("ENGRAM_CLOUD_TLS_KEY"),
++		listenCloudDuringStartup,
++	)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/internal/cloud/cloudserver/cloudserver.go b/internal/cloud/cloudserver/cloudserver.go
+index 61456b68..2f4081d1 100644
+--- a/internal/cloud/cloudserver/cloudserver.go
++++ b/internal/cloud/cloudserver/cloudserver.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"log"
+ 	"net/http"
++	"os"
+ 	"strings"
+ 	"time"
+ 
+@@ -89,7 +90,10 @@ type CloudServer struct {
+ 	// version is the optional running build identifier surfaced in the
+ 	// dashboard chrome (Layout footer + LoginPage). An empty identifier is
+ 	// displayed as "version unknown" on both surfaces.
+-	version string
++	version           string
++	tlsCertFile       string
++	tlsKeyFile        string
++	dashboardDisabled bool
+ }
+ 
+ const defaultHost = "127.0.0.1"
+@@ -176,6 +180,46 @@ func WithDashboardAdminToken(adminToken string) Option {
+ 	}
+ }
+ 
++// WithTLS serves over HTTPS using the given certificate and key.
++//
++// The server otherwise listens in the clear, which is only safe behind a
++// tunnel. Terminating TLS here lets the listener be published directly: the
++// bearer token rides in a request header and the project name in the query
++// string, so neither is protected by the payload sealing that cloudcrypto
++// applies.
++//
++// A half-configured pair is ignored rather than fatal: a deployment that sets
++// only one of the two keeps serving plain HTTP instead of failing to boot.
++func WithTLS(certFile, keyFile string) Option {
++	return func(s *CloudServer) {
++		s.tlsCertFile = strings.TrimSpace(certFile)
++		s.tlsKeyFile = strings.TrimSpace(keyFile)
++	}
++}
++
++// WithoutDashboard drops the browser dashboard routes.
++//
++// Everything under /sync and /admin sits behind withAuth, but the dashboard
++// bootstrap and login pages are reachable before authentication. On a listener
++// exposed to the internet that is the whole pre-auth surface, and a deployment
++// that never opens the dashboard has no reason to carry it.
++func WithoutDashboard() Option {
++	return func(s *CloudServer) {
++		s.dashboardDisabled = true
++	}
++}
++
++// WithDashboardFromEnv disables the dashboard when ENGRAM_CLOUD_DASHBOARD=0.
++// Keeping the default on preserves upstream behaviour for anyone who relies on
++// the browser surface.
++func WithDashboardFromEnv() Option {
++	return func(s *CloudServer) {
++		if strings.TrimSpace(os.Getenv("ENGRAM_CLOUD_DASHBOARD")) == "0" {
++			WithoutDashboard()(s)
++		}
++	}
++}
++
+ func WithMaxPushBodyBytes(limit int64) Option {
+ 	return func(s *CloudServer) {
+ 		if limit > 0 {
+@@ -245,10 +289,17 @@ func (s *CloudServer) Start(startup *StartupListener) error {
+ 	if startup.addr != addr {
+ 		return fmt.Errorf("cloud server address %s differs from startup listener %s (bound to %s)", addr, startup.addr, startup.Addr())
+ 	}
++	if s.tlsCertFile != "" && s.tlsKeyFile != "" && !startup.tlsEnabled {
++		return fmt.Errorf("cloud server requires a TLS startup listener when certificate and key are configured")
++	}
+ 	if err := startup.publish(s.Handler()); err != nil {
+ 		return err
+ 	}
+-	log.Printf("[engram-cloud] listening on %s", addr)
++	if startup.tlsEnabled {
++		log.Printf("[engram-cloud] listening on %s (TLS)", addr)
++	} else {
++		log.Printf("[engram-cloud] listening on %s", addr)
++	}
+ 	ctx := startup.InitializationContext()
+ 	<-ctx.Done()
+ 	return context.Cause(ctx)
+@@ -274,6 +325,38 @@ func (s *CloudServer) routes() {
+ 		http.Redirect(w, r, "/dashboard/", http.StatusFound)
+ 	})
+ 	s.mux.HandleFunc("GET /health", s.handleHealth)
++	// The dashboard is the only pre-authentication surface on this listener:
++	// /dashboard/bootstrap and the login page answer before withAuth runs.
++	// Everything registered below stays either way.
++	if !s.dashboardDisabled {
++		s.mountDashboard()
++	}
++	s.mux.HandleFunc("GET /sync/pull", s.withAuth(s.handlePullManifest))
++	s.mux.HandleFunc("GET /sync/pull/{chunkID}", s.withAuth(s.handlePullChunk))
++	s.mux.HandleFunc("POST /sync/push", s.withAuth(s.handlePushChunk))
++	s.mux.HandleFunc("POST /sync/session-authorities", s.withAuth(s.handleRegisterSessionAuthority))
++	s.mux.HandleFunc("POST /sync/prompt-pair-claims", s.withAuth(s.handlePromptPairClaim))
++	s.mux.HandleFunc("POST /sync/prompt-source-attestations", s.withAuth(s.handlePromptSourceAttestation))
++	s.mux.HandleFunc("POST /sync/prompt-source-attestations/verify", s.withAuth(s.handleVerifyPromptSourceAttestation))
++	s.mux.HandleFunc("POST /sync/mutations/push", s.withAuth(s.handleMutationPush))
++	s.mux.HandleFunc("GET /sync/mutations/pull", s.withAuth(s.handleMutationPull))
++	s.mux.HandleFunc("GET /admin/users", s.withAuth(s.handleAdminListUsers))
++	s.mux.HandleFunc("POST /admin/users", s.withAuth(s.handleAdminCreateUser))
++	s.mux.HandleFunc("POST /admin/users/{principalID}/enable", s.withAuth(s.handleAdminEnableUser))
++	s.mux.HandleFunc("POST /admin/users/{principalID}/disable", s.withAuth(s.handleAdminDisableUser))
++	s.mux.HandleFunc("GET /admin/users/{principalID}/tokens", s.withAuth(s.handleAdminListTokens))
++	s.mux.HandleFunc("POST /admin/users/{principalID}/tokens", s.withAuth(s.handleAdminCreateToken))
++	s.mux.HandleFunc("POST /admin/tokens/{tokenID}/revoke", s.withAuth(s.handleAdminRevokeToken))
++	s.mux.HandleFunc("GET /admin/users/{principalID}/grants", s.withAuth(s.handleAdminListGrants))
++	s.mux.HandleFunc("POST /admin/users/{principalID}/grants", s.withAuth(s.handleAdminCreateGrant))
++	s.mux.HandleFunc("POST /admin/users/{principalID}/grants/{project}/revoke", s.withAuth(s.handleAdminRevokeGrant))
++}
++
++// mountDashboard registers the browser surface: dashboard.Mount for the main
++// entry point plus the bootstrap and managed-user routes that hang off it.
++// Kept whole and in one place so WithoutDashboard drops all of it -- wrapping
++// only the HandleFunc calls below Mount would leave /dashboard/ itself served.
++func (s *CloudServer) mountDashboard() {
+ 	var dashboardStore dashboard.DashboardStore
+ 	if store, ok := s.store.(dashboard.DashboardStore); ok {
+ 		dashboardStore = store
+@@ -351,25 +434,6 @@ func (s *CloudServer) routes() {
+ 	s.mux.HandleFunc("POST /dashboard/admin/tokens/{tokenID}/revoke", s.requireDashboardSession(s.handleDashboardRevokeManagedToken))
+ 	s.mux.HandleFunc("POST /dashboard/admin/users/{principalID}/grants", s.requireDashboardSession(s.handleDashboardCreateManagedGrant))
+ 	s.mux.HandleFunc("POST /dashboard/admin/users/{principalID}/grants/{project}/revoke", s.requireDashboardSession(s.handleDashboardRevokeManagedGrant))
+-	s.mux.HandleFunc("GET /sync/pull", s.withAuth(s.handlePullManifest))
+-	s.mux.HandleFunc("GET /sync/pull/{chunkID}", s.withAuth(s.handlePullChunk))
+-	s.mux.HandleFunc("POST /sync/push", s.withAuth(s.handlePushChunk))
+-	s.mux.HandleFunc("POST /sync/session-authorities", s.withAuth(s.handleRegisterSessionAuthority))
+-	s.mux.HandleFunc("POST /sync/prompt-pair-claims", s.withAuth(s.handlePromptPairClaim))
+-	s.mux.HandleFunc("POST /sync/prompt-source-attestations", s.withAuth(s.handlePromptSourceAttestation))
+-	s.mux.HandleFunc("POST /sync/prompt-source-attestations/verify", s.withAuth(s.handleVerifyPromptSourceAttestation))
+-	s.mux.HandleFunc("POST /sync/mutations/push", s.withAuth(s.handleMutationPush))
+-	s.mux.HandleFunc("GET /sync/mutations/pull", s.withAuth(s.handleMutationPull))
+-	s.mux.HandleFunc("GET /admin/users", s.withAuth(s.handleAdminListUsers))
+-	s.mux.HandleFunc("POST /admin/users", s.withAuth(s.handleAdminCreateUser))
+-	s.mux.HandleFunc("POST /admin/users/{principalID}/enable", s.withAuth(s.handleAdminEnableUser))
+-	s.mux.HandleFunc("POST /admin/users/{principalID}/disable", s.withAuth(s.handleAdminDisableUser))
+-	s.mux.HandleFunc("GET /admin/users/{principalID}/tokens", s.withAuth(s.handleAdminListTokens))
+-	s.mux.HandleFunc("POST /admin/users/{principalID}/tokens", s.withAuth(s.handleAdminCreateToken))
+-	s.mux.HandleFunc("POST /admin/tokens/{tokenID}/revoke", s.withAuth(s.handleAdminRevokeToken))
+-	s.mux.HandleFunc("GET /admin/users/{principalID}/grants", s.withAuth(s.handleAdminListGrants))
+-	s.mux.HandleFunc("POST /admin/users/{principalID}/grants", s.withAuth(s.handleAdminCreateGrant))
+-	s.mux.HandleFunc("POST /admin/users/{principalID}/grants/{project}/revoke", s.withAuth(s.handleAdminRevokeGrant))
+ }
+ 
+ // dashboardStoreForRequest creates a fresh immutable view for managed
+diff --git a/internal/cloud/cloudserver/startup.go b/internal/cloud/cloudserver/startup.go
+index 9b486903..e0ffcc3a 100644
+--- a/internal/cloud/cloudserver/startup.go
++++ b/internal/cloud/cloudserver/startup.go
+@@ -20,9 +20,17 @@ type StartupListener struct {
+ 	mu             sync.Mutex
+ 	ready          chan struct{}
+ 	handler        http.Handler
++	tlsEnabled     bool
+ }
+ 
+-func ListenDuringStartup(host string, port int, listen func(string, string) (net.Listener, error)) (*StartupListener, error) {
++// ListenDuringStartupTLS binds the listener before initialization completes.
++// TLS is enabled only when both certFile and keyFile are non-empty after
++// trimming; a half-configured pair keeps serving plain HTTP.
++func ListenDuringStartupTLS(host string, port int, certFile, keyFile string, listen func(string, string) (net.Listener, error)) (*StartupListener, error) {
++	certFile = strings.TrimSpace(certFile)
++	keyFile = strings.TrimSpace(keyFile)
++	tlsEnabled := certFile != "" && keyFile != ""
++
+ 	addr := cloudListenAddress(host, port)
+ 	listener, err := listen("tcp", addr)
+ 	if err != nil {
+@@ -30,13 +38,18 @@ func ListenDuringStartup(host string, port int, listen func(string, string) (net
+ 	}
+ 	ctx, cancel := context.WithCancelCause(context.Background())
+ 	startup := &StartupListener{
+-		addr: addr, listener: listener, initialization: ctx, ready: make(chan struct{}),
++		addr: addr, listener: listener, initialization: ctx, ready: make(chan struct{}), tlsEnabled: tlsEnabled,
+ 	}
+ 	startup.server = http.Server{Handler: http.HandlerFunc(startup.serveHTTP), DisableGeneralOptionsHandler: true}
+ 	go func() {
+-		err := startup.server.Serve(listener)
++		var serveErr error
++		if tlsEnabled {
++			serveErr = startup.server.ServeTLS(listener, certFile, keyFile)
++		} else {
++			serveErr = startup.server.Serve(listener)
++		}
+ 		startup.mu.Lock()
+-		cancel(err)
++		cancel(serveErr)
+ 		startup.mu.Unlock()
+ 	}()
+ 	return startup, nil
+diff --git a/internal/cloud/cloudserver/tls_dashboard_test.go b/internal/cloud/cloudserver/tls_dashboard_test.go
+new file mode 100644
+index 00000000..19b18fa6
+--- /dev/null
++++ b/internal/cloud/cloudserver/tls_dashboard_test.go
+@@ -0,0 +1,238 @@
++package cloudserver
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func writeSelfSignedCertPair(t *testing.T) (certFile, keyFile string, pool *x509.CertPool) {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatalf("generate key: %v", err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: "127.0.0.1"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatalf("create certificate: %v", err)
++	}
++	keyDER, err := x509.MarshalECPrivateKey(priv)
++	if err != nil {
++		t.Fatalf("marshal private key: %v", err)
++	}
++	dir := t.TempDir()
++	certFile = filepath.Join(dir, "server.crt")
++	keyFile = filepath.Join(dir, "server.key")
++	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
++	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
++	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
++		t.Fatalf("write cert: %v", err)
++	}
++	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
++		t.Fatalf("write key: %v", err)
++	}
++	pool = x509.NewCertPool()
++	if !pool.AppendCertsFromPEM(certPEM) {
++		t.Fatal("append self-signed cert to pool")
++	}
++	return certFile, keyFile, pool
++}
++
++func TestListenDuringStartupTLS(t *testing.T) {
++	certFile, keyFile, pool := writeSelfSignedCertPair(t)
++	startup, err := ListenDuringStartupTLS("127.0.0.1", 0, certFile, keyFile, net.Listen)
++	if err != nil {
++		t.Fatalf("ListenDuringStartupTLS: %v", err)
++	}
++	t.Cleanup(startup.Close)
++
++	addr := startup.Addr().String()
++	httpsClient := &http.Client{
++		Transport: &http.Transport{
++			TLSClientConfig: &tls.Config{RootCAs: pool},
++		},
++		Timeout: 5 * time.Second,
++	}
++
++	// Before publish, HTTPS must answer 503.
++	resp, err := httpsClient.Get("https://" + addr + "/health")
++	if err != nil {
++		t.Fatalf("HTTPS pre-publish GET: %v", err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusServiceUnavailable {
++		t.Fatalf("pre-publish status = %d, want 503", resp.StatusCode)
++	}
++
++	// Plain HTTP to the TLS listener must fail.
++	plainClient := &http.Client{Timeout: 3 * time.Second}
++	if resp, err := plainClient.Get("http://" + addr + "/health"); err == nil {
++		_ = resp.Body.Close()
++		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusServiceUnavailable {
++			t.Fatalf("plain HTTP unexpectedly succeeded against TLS listener: status %d", resp.StatusCode)
++		}
++	}
++
++	// Start publishes the CloudServer handler; HTTPS /health then answers 200.
++	s := New(&fakeStore{}, fakeAuth{}, 0, WithHost("127.0.0.1"), WithTLS(certFile, keyFile))
++	done := make(chan error, 1)
++	go func() {
++		done <- s.Start(startup)
++	}()
++
++	deadline := time.Now().Add(3 * time.Second)
++	for {
++		resp, err = httpsClient.Get("https://" + addr + "/health")
++		if err == nil {
++			_ = resp.Body.Close()
++			if resp.StatusCode == http.StatusOK {
++				break
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("HTTPS /health did not reach 200 before deadline: last=%v err=%v", resp, err)
++		}
++		time.Sleep(15 * time.Millisecond)
++	}
++
++	startup.Close()
++	if err := <-done; err == nil || !strings.Contains(err.Error(), "closed") {
++		t.Fatalf("expected closed error after shutdown, got %v", err)
++	}
++}
++
++func TestListenDuringStartupTLSIgnoresHalfConfiguredPair(t *testing.T) {
++	for _, tc := range []struct{ cert, key string }{
++		{"only.crt", ""},
++		{"", "only.key"},
++		{"  ", "  "},
++	} {
++		startup, err := ListenDuringStartupTLS("127.0.0.1", 0, tc.cert, tc.key, net.Listen)
++		if err != nil {
++			t.Fatalf("cert=%q key=%q: %v", tc.cert, tc.key, err)
++		}
++		if startup.tlsEnabled {
++			startup.Close()
++			t.Fatalf("cert=%q key=%q enabled TLS", tc.cert, tc.key)
++		}
++		client := &http.Client{Timeout: 3 * time.Second}
++		resp, err := client.Get("http://" + startup.Addr().String() + "/health")
++		startup.Close()
++		if err != nil {
++			t.Fatalf("cert=%q key=%q plain HTTP failed: %v", tc.cert, tc.key, err)
++		}
++		_ = resp.Body.Close()
++		if resp.StatusCode != http.StatusServiceUnavailable {
++			t.Fatalf("cert=%q key=%q status=%d, want 503", tc.cert, tc.key, resp.StatusCode)
++		}
++	}
++}
++
++func TestStartRejectsTLSConfigOnPlainStartupListener(t *testing.T) {
++	startup, err := ListenDuringStartupTLS("127.0.0.1", 0, "", "", net.Listen)
++	if err != nil {
++		t.Fatalf("ListenDuringStartup: %v", err)
++	}
++	defer startup.Close()
++
++	s := New(&fakeStore{}, fakeAuth{}, 0, WithHost("127.0.0.1"), WithTLS("/tmp/server.crt", "/tmp/server.key"))
++	if err := s.Start(startup); err == nil {
++		t.Fatal("expected Start to reject plain startup listener when TLS cert and key are set")
++	}
++}
++
++func TestWithoutDashboardDropsPreAuthRoutes(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		opts     []Option
++		wantCode int
++	}{
++		{"dashboard on", nil, http.StatusSeeOther},
++		{"dashboard off", []Option{WithoutDashboard()}, http.StatusNotFound},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := New(&fakeStore{}, fakeAuth{}, 0, tc.opts...)
++			rec := httptest.NewRecorder()
++			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/bootstrap", nil))
++			if rec.Code != tc.wantCode {
++				t.Fatalf("/dashboard/bootstrap = %d, want %d", rec.Code, tc.wantCode)
++			}
++
++			// /dashboard/bootstrap alone does not prove the surface is gone.
++			// It is registered directly on the mux, while the main entry point
++			// and the login page come from dashboard.Mount -- a guard placed
++			// around only the direct HandleFunc calls would pass the check
++			// above while still serving the dashboard itself.
++			if tc.opts != nil {
++				for _, path := range []string{
++					"/dashboard",
++					"/dashboard/",
++					"/dashboard/login",
++					"/dashboard/health",
++					"/dashboard/browser/prompts",
++					"/dashboard/admin/users/p1",
++				} {
++					rec = httptest.NewRecorder()
++					s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
++					if rec.Code != http.StatusNotFound {
++						t.Fatalf("%s = %d with the dashboard disabled, want 404", path, rec.Code)
++					}
++				}
++			}
++
++			// Disabling the dashboard must not take the sync API with it.
++			// The provenance routes are listed explicitly because they were
++			// added upstream inside the block this patch relocates, so a
++			// future merge that drops them would otherwise go unnoticed.
++			for _, probe := range []struct{ method, path string }{
++				{http.MethodGet, "/sync/pull"},
++				{http.MethodGet, "/health"},
++				{http.MethodPost, "/sync/push"},
++				{http.MethodPost, "/sync/session-authorities"},
++				{http.MethodPost, "/sync/prompt-pair-claims"},
++				{http.MethodPost, "/sync/prompt-source-attestations"},
++				{http.MethodPost, "/sync/prompt-source-attestations/verify"},
++				{http.MethodPost, "/sync/mutations/push"},
++				{http.MethodGet, "/sync/mutations/pull"},
++			} {
++				rec = httptest.NewRecorder()
++				s.Handler().ServeHTTP(rec, httptest.NewRequest(probe.method, probe.path, nil))
++				if rec.Code == http.StatusNotFound {
++					t.Fatalf("%s %s disappeared along with the dashboard", probe.method, probe.path)
++				}
++			}
++		})
++	}
++}
++
++func TestDashboardFromEnvOptOut(t *testing.T) {
++	t.Setenv("ENGRAM_CLOUD_DASHBOARD", "0")
++	s := New(&fakeStore{}, fakeAuth{}, 0, WithDashboardFromEnv())
++	rec := httptest.NewRecorder()
++	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/bootstrap", nil))
++	if rec.Code != http.StatusNotFound {
++		t.Fatalf("/dashboard/bootstrap = %d, want 404", rec.Code)
++	}
++}
+diff --git a/internal/cloud/remote/tls_client_test.go b/internal/cloud/remote/tls_client_test.go
+new file mode 100644
+index 00000000..23301793
+--- /dev/null
++++ b/internal/cloud/remote/tls_client_test.go
+@@ -0,0 +1,106 @@
++package remote
++
++import (
++	"crypto/tls"
++	"encoding/pem"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// writeCertPEM saves the test server's certificate so the client can be told to
++// trust exactly it.
++func writeCertPEM(t *testing.T, srv *httptest.Server) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "ca.pem")
++	block := &pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}
++	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
++		t.Fatalf("write cert: %v", err)
++	}
++	return path
++}
++
++func TestClientRejectsUntrustedCertByDefault(t *testing.T) {
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++	}))
++	defer srv.Close()
++
++	client, err := newRemoteHTTPClient(ordinaryOperationTimeout, "")
++	if err != nil {
++		t.Fatalf("new client: %v", err)
++	}
++	// Without being told what to trust, a self-signed server must be refused --
++	// silently accepting it would make the TLS pointless.
++	if _, err := client.Get(srv.URL); err == nil {
++		t.Fatal("connected to an untrusted self-signed server")
++	}
++}
++
++func TestClientTrustsConfiguredCAFile(t *testing.T) {
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++	}))
++	defer srv.Close()
++
++	t.Setenv("ENGRAM_CLOUD_CA_FILE", writeCertPEM(t, srv))
++	client, err := newRemoteHTTPClient(ordinaryOperationTimeout, "")
++	if err != nil {
++		t.Fatalf("new client: %v", err)
++	}
++	resp, err := client.Get(srv.URL)
++	if err != nil {
++		t.Fatalf("get with configured CA: %v", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("status = %d", resp.StatusCode)
++	}
++
++	tr, ok := client.Transport.(*http.Transport)
++	if !ok || tr.TLSClientConfig == nil {
++		t.Fatal("client did not get a TLS config")
++	}
++	// The pool must replace the system roots, not extend them: the point is to
++	// trust this one certificate, not to widen what the machine already trusts.
++	if tr.TLSClientConfig.RootCAs == nil {
++		t.Fatal("RootCAs was not set")
++	}
++	if tr.TLSClientConfig.InsecureSkipVerify {
++		t.Fatal("verification was disabled instead of pinned")
++	}
++	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
++		t.Fatalf("MinVersion = %x, want >= TLS1.2", tr.TLSClientConfig.MinVersion)
++	}
++}
++
++func TestClientFailsLoudlyOnBadCAFile(t *testing.T) {
++	dir := t.TempDir()
++
++	t.Setenv("ENGRAM_CLOUD_CA_FILE", filepath.Join(dir, "missing.pem"))
++	if _, err := newRemoteHTTPClient(ordinaryOperationTimeout, ""); err == nil {
++		t.Fatal("a missing CA file was accepted")
++	}
++
++	junk := filepath.Join(dir, "junk.pem")
++	if err := os.WriteFile(junk, []byte("not a certificate"), 0o600); err != nil {
++		t.Fatalf("write junk: %v", err)
++	}
++	t.Setenv("ENGRAM_CLOUD_CA_FILE", junk)
++	// Falling back to the system pool here would quietly drop the pinning.
++	if _, err := newRemoteHTTPClient(ordinaryOperationTimeout, ""); err == nil {
++		t.Fatal("an unparseable CA file was accepted")
++	}
++}
++
++func TestNewTransportsPropagateCAFailure(t *testing.T) {
++	t.Setenv("ENGRAM_CLOUD_CA_FILE", filepath.Join(t.TempDir(), "nope.pem"))
++	if _, err := NewRemoteTransport("https://example.invalid", "tok", "proj"); err == nil {
++		t.Fatal("NewRemoteTransport ignored the CA failure")
++	}
++	if _, err := NewMutationTransport("https://example.invalid", "tok"); err == nil {
++		t.Fatal("NewMutationTransport ignored the CA failure")
++	}
++}
+diff --git a/internal/cloud/remote/transport.go b/internal/cloud/remote/transport.go
+index 6c67a172..1757cd28 100644
+--- a/internal/cloud/remote/transport.go
++++ b/internal/cloud/remote/transport.go
+@@ -2,6 +2,8 @@ package remote
+ 
+ import (
+ 	"bytes"
++	"crypto/tls"
++	"crypto/x509"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -9,6 +11,7 @@ import (
+ 	"log"
+ 	"net/http"
+ 	"net/url"
++	"os"
+ 	"strings"
+ 	"time"
+ 
+@@ -101,12 +104,20 @@ func NewRemoteTransport(baseURL, token, project string) (*RemoteTransport, error
+ 	if project == "" {
+ 		return nil, fmt.Errorf("cloud: project is required")
+ 	}
++	httpClient, err := newRemoteHTTPClient(ordinaryOperationTimeout, token)
++	if err != nil {
++		return nil, err
++	}
++	writeHTTPClient, err := newRemoteHTTPClient(writeChunkTimeout, token)
++	if err != nil {
++		return nil, err
++	}
+ 	return &RemoteTransport{
+ 		baseURL:         normalized,
+ 		token:           token,
+ 		project:         project,
+-		httpClient:      newRemoteHTTPClient(ordinaryOperationTimeout, token),
+-		writeHTTPClient: newRemoteHTTPClient(writeChunkTimeout, token),
++		httpClient:      httpClient,
++		writeHTTPClient: writeHTTPClient,
+ 	}, nil
+ }
+ 
+@@ -122,7 +133,14 @@ func validateBearerBaseURL(baseURL, token string) (string, string, error) {
+ 	return normalized, token, nil
+ }
+ 
+-func newRemoteHTTPClient(timeout time.Duration, token string) *http.Client {
++// newRemoteHTTPClient builds the client both transports use.
++//
++// A self-hosted server usually presents a certificate no public CA signed. Go
++// has no environment knob for that on macOS -- it defers to the platform
++// verifier, so SSL_CERT_FILE is ignored -- and the alternative, installing the
++// CA as a system trust root, would make every program on the machine trust it
++// and needs sudo besides. ENGRAM_CLOUD_CA_FILE narrows that to this client.
++func newRemoteHTTPClient(timeout time.Duration, token string) (*http.Client, error) {
+ 	client := &http.Client{Timeout: timeout}
+ 	if token != "" {
+ 		client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+@@ -132,7 +150,25 @@ func newRemoteHTTPClient(timeout time.Duration, token string) *http.Client {
+ 			return nil
+ 		}
+ 	}
+-	return client
++
++	caFile := strings.TrimSpace(os.Getenv("ENGRAM_CLOUD_CA_FILE"))
++	if caFile == "" {
++		return client, nil
++	}
++	pem, err := os.ReadFile(caFile)
++	if err != nil {
++		return nil, fmt.Errorf("cloud: read ENGRAM_CLOUD_CA_FILE %q: %w", caFile, err)
++	}
++	pool := x509.NewCertPool()
++	if !pool.AppendCertsFromPEM(pem) {
++		return nil, fmt.Errorf("cloud: ENGRAM_CLOUD_CA_FILE %q holds no usable certificate", caFile)
++	}
++	// Replace rather than extend the system pool: the point is to trust exactly
++	// this certificate for this server, not to widen what is already trusted.
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
++	client.Transport = transport
++	return client, nil
+ }
+ 
+ func validateBaseURL(raw string) (string, error) {
+@@ -362,10 +398,14 @@ func NewMutationTransport(baseURL, token string) (*MutationTransport, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	httpClient, err := newRemoteHTTPClient(ordinaryOperationTimeout, token)
++	if err != nil {
++		return nil, err
++	}
+ 	return &MutationTransport{
+ 		baseURL:    normalized,
+ 		token:      token,
+-		httpClient: newRemoteHTTPClient(ordinaryOperationTimeout, token),
++		httpClient: httpClient,
+ 	}, nil
+ }
+ 
